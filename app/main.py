@@ -14,7 +14,22 @@ from .db import BASE_DIR, UPLOADS_DIR, ensure_db, now_iso, read_db, uid, write_d
 
 load_dotenv(BASE_DIR / ".env")
 app = FastAPI(title="Tsunami TKD Backend")
-app.add_middleware(CORSMiddleware, allow_origins=[os.getenv("CLIENT_ORIGIN", "http://localhost:3000"), "http://localhost:3000", "http://127.0.0.1:3000"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        origin
+        for origin in [
+            "https://tsunami-front.vercel.app",
+            os.getenv("CLIENT_ORIGIN"),
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+        ]
+        if origin
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 ensure_db()
 app.mount("/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
 
