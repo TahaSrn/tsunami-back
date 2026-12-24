@@ -1,0 +1,41 @@
+﻿# Tsunami TKD Backend (FastAPI)
+
+بک‌اند پروژه باشگاه تکواندو سونامی با **Python + FastAPI**.
+
+## اجرا
+
+```bash
+cd C:\Users\Taha\Desktop\tsunami-tkd-backend
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+uvicorn app.main:app --reload --port 4000
+```
+
+سرور: `http://localhost:4000`
+مستندات Swagger: `http://localhost:4000/docs`
+
+## API ها
+
+- `GET /api/health`
+- `GET /api/settings`
+- `GET /api/classes`
+- `POST /api/contact`
+- `POST /api/auth/register`
+- `POST /api/auth/login`
+- `GET /api/auth/me`
+- `PUT /api/profile` (multipart + avatar)
+- `GET /api/enrollments`
+- `POST /api/enrollments`
+- `DELETE /api/enrollments/{class_id}`
+- `GET /api/payments`
+- `POST /api/payments` (multipart + receipt)
+
+## ذخیره‌سازی
+
+- داده‌ها: `data/db.json`
+- فایل‌ها: `uploads/avatars` , `uploads/receipts`
+## پنل مدیر
+
+برای ساخت مدیر نخست، متغیرهای ADMIN_NAME، ADMIN_PHONE و ADMIN_PASSWORD را در فایل .env تنظیم کنید و سپس بک‌اند را اجرا کنید. اگر پروژه قبلاً کاربر داشته باشد و این متغیرها تنظیم نشده باشند، نخستین حساب موجود به مدیر تبدیل می‌شود. پنل در مسیر /admin در دسترس است.
+
