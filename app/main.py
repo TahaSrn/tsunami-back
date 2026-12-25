@@ -7,8 +7,10 @@ from typing import Optional
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
+from .agreement import build_agreement_html
 from .auth import create_token, get_current_admin, get_current_user, hash_password, safe_user, verify_password
 from .db import BASE_DIR, UPLOADS_DIR, ensure_db, now_iso, read_db, uid, write_db
 
@@ -50,6 +52,19 @@ def save_upload(file: UploadFile, folder: str, allowed: tuple[str, ...]) -> str:
     return f"/uploads/{folder}/{name}"
 
 
+def delete_uploads(urls: list) -> None:
+    root = UPLOADS_DIR.resolve()
+    for url in urls:
+        if not isinstance(url, str) or not url.startswith("/uploads/"):
+            continue
+        try:
+            path = (root / url[len("/uploads/"):]).resolve()
+            if root in path.parents and path.is_file():
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def fee_month(value: str) -> tuple[str, int]:
     parts = " ".join(str(value).strip().split()).translate(DIGITS).split(" ")
     if len(parts) != 2 or parts[0] not in MONTHS or not parts[1].isdigit() or not 1300 <= int(parts[1]) <= 1600:
@@ -63,26 +78,44 @@ def enrollment_month_key(value: str) -> int:
     except Exception:
         return 0
     starts = [(3, 21), (4, 21), (5, 22), (6, 22), (7, 23), (8, 23), (9, 23), (10, 23), (11, 22), (12, 22), (1, 21), (2, 20)]
+    order = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2]
+    def pos(month_day: tuple[int, int]) -> int:
+        return order.index(month_day[0]) * 100 + month_day[1]
     current = (date.month, date.day)
-    index = next((i + 1 for i in range(11, -1, -1) if current >= starts[i]), 12)
+    matches = [i for i, start in enumerate(starts) if pos(start) <= pos(current)]
+    index = (matches[-1] if matches else 11) + 1
     return (date.year - (621 if current >= (3, 21) else 622)) * 12 + index
+
+
+def current_month_key() -> int:
+    return enrollment_month_key(datetime.now().isoformat())
 
 
 def bootstrap_admin():
     db = read_db()
-    if any(user.get("role") == "admin" for user in db["users"]):
-        return
     phone, password = os.getenv("ADMIN_PHONE", "").strip(), os.getenv("ADMIN_PASSWORD", "")
-    if phone:
+    if phone and password:
         user = next((item for item in db["users"] if item.get("phone") == phone), None)
         if user:
-            user["role"] = "admin"
-        else:
-            if len(password) < 8:
-                raise RuntimeError("ADMIN_PASSWORD باید حداقل ۸ کاراکتر باشد.")
-            db["users"].append({"id": uid("usr"), "name": os.getenv("ADMIN_NAME", "مدیر باشگاه"), "phone": phone, "email": "", "passwordHash": hash_password(password), "role": "admin", "birthDate": "", "nationalId": "", "gender": "", "emergencyContact": "", "address": "", "belt": "", "avatar": "", "bio": "", "createdAt": now_iso()})
+            changed = False
+            if user.get("role") != "admin":
+                user["role"] = "admin"
+                changed = True
+            # Apply the configured bootstrap password once, until the admin changes it in the app.
+            if not user.get("passwordManaged") and not verify_password(password, user.get("passwordHash", "")):
+                user["passwordHash"] = hash_password(password)
+                changed = True
+            if changed:
+                write_db(db)
+            return
+        if len(password) < 8:
+            raise RuntimeError("ADMIN_PASSWORD باید حداقل ۸ کاراکتر باشد.")
+        db["users"].append({"id": uid("usr"), "name": os.getenv("ADMIN_NAME", "مدیر باشگاه"), "phone": phone, "email": "", "passwordHash": hash_password(password), "role": "admin", "passwordManaged": False, "birthDate": "", "nationalId": "", "gender": "", "emergencyContact": "", "address": "", "belt": "", "avatar": "", "bio": "", "insurancePhoto": "", "medicalLetterPhoto": "", "agreementAccepted": False, "registrationStatus": "approved", "rejectionReason": "", "createdAt": now_iso()})
         write_db(db)
-    elif db["users"]:
+        return
+    if any(user.get("role") == "admin" for user in db["users"]):
+        return
+    if db["users"]:
         db["users"][0]["role"] = "admin"
         write_db(db)
 
@@ -110,6 +143,11 @@ def classes():
     return output
 
 
+@app.get("/api/players")
+def players():
+    return read_db()["players"]
+
+
 @app.post("/api/contact")
 def contact(payload: dict):
     name, phone, message = (str(payload.get(key, "")).strip() for key in ("name", "phone", "message"))
@@ -123,13 +161,13 @@ def contact(payload: dict):
 
 @app.post("/api/auth/register")
 def register(payload: dict):
-    name, phone, password = str(payload.get("name", "")).strip(), str(payload.get("phone", "")).strip(), str(payload.get("password", ""))
+    name, phone, password = str(payload.get("name", "")).strip(), str(payload.get("phone", "")).strip().translate(DIGITS), str(payload.get("password", ""))
     if not name or not re.match(r"^09\d{9}$", phone) or len(password) < 4:
         raise HTTPException(status_code=400, detail="نام، شماره موبایل معتبر و رمز عبور حداقل ۴ کاراکتر الزامی است.")
     db = read_db()
     if any(user["phone"] == phone for user in db["users"]):
         raise HTTPException(status_code=409, detail="این شماره موبایل قبلاً ثبت شده است.")
-    user = {"id": uid("usr"), "name": name, "phone": phone, "email": str(payload.get("email", "")).strip(), "passwordHash": hash_password(password), "role": "athlete", "birthDate": "", "nationalId": "", "gender": "", "emergencyContact": "", "address": "", "belt": "", "avatar": "", "bio": "", "createdAt": now_iso()}
+    user = {"id": uid("usr"), "name": name, "phone": phone, "email": str(payload.get("email", "")).strip(), "passwordHash": hash_password(password), "role": "athlete", "birthDate": "", "nationalId": "", "gender": "", "emergencyContact": "", "address": "", "belt": "", "avatar": "", "bio": "", "insurancePhoto": "", "medicalLetterPhoto": "", "agreementAccepted": False, "registrationStatus": "incomplete", "rejectionReason": "", "createdAt": now_iso()}
     db["users"].append(user)
     write_db(db)
     return {"token": create_token(user), "user": safe_user(user)}
@@ -137,7 +175,7 @@ def register(payload: dict):
 
 @app.post("/api/auth/login")
 def login(payload: dict):
-    phone, password = str(payload.get("phone", "")).strip(), str(payload.get("password", ""))
+    phone, password = str(payload.get("phone", "")).strip().translate(DIGITS), str(payload.get("password", ""))
     user = next((item for item in read_db()["users"] if item["phone"] == phone), None)
     if not user or not verify_password(password, user.get("passwordHash", "")):
         raise HTTPException(status_code=401, detail="شماره موبایل یا رمز عبور نادرست است.")
@@ -149,23 +187,78 @@ def me(current_user: dict = Depends(get_current_user)):
     return {"user": safe_user(current_user)}
 
 
+REQUIRED_PROFILE_FIELDS = [
+    ("name", "نام و نام خانوادگی"),
+    ("phone", "شماره موبایل"),
+    ("nationalId", "کد ملی"),
+    ("birthDate", "تاریخ تولد"),
+    ("gender", "جنسیت"),
+    ("belt", "کمربند"),
+    ("emergencyContact", "شماره تماس اضطراری"),
+    ("address", "آدرس"),
+]
+
+
 @app.put("/api/profile")
-def profile(name: Optional[str] = Form(None), phone: Optional[str] = Form(None), email: Optional[str] = Form(None), birthDate: Optional[str] = Form(None), nationalId: Optional[str] = Form(None), gender: Optional[str] = Form(None), emergencyContact: Optional[str] = Form(None), address: Optional[str] = Form(None), belt: Optional[str] = Form(None), bio: Optional[str] = Form(None), removeAvatar: Optional[str] = Form(None), avatar: Optional[UploadFile] = File(None), current_user: dict = Depends(get_current_user)):
+def profile(
+    name: Optional[str] = Form(None),
+    phone: Optional[str] = Form(None),
+    email: Optional[str] = Form(None),
+    birthDate: Optional[str] = Form(None),
+    nationalId: Optional[str] = Form(None),
+    gender: Optional[str] = Form(None),
+    emergencyContact: Optional[str] = Form(None),
+    address: Optional[str] = Form(None),
+    belt: Optional[str] = Form(None),
+    bio: Optional[str] = Form(None),
+    agreementAccepted: Optional[str] = Form(None),
+    removeAvatar: Optional[str] = Form(None),
+    avatar: Optional[UploadFile] = File(None),
+    insurancePhoto: Optional[UploadFile] = File(None),
+    medicalLetterPhoto: Optional[UploadFile] = File(None),
+    current_user: dict = Depends(get_current_user),
+):
     db = read_db()
     user = next((item for item in db["users"] if item["id"] == current_user["id"]), None)
     for key, value in {"name": name, "phone": phone, "email": email, "birthDate": birthDate, "nationalId": nationalId, "gender": gender, "emergencyContact": emergencyContact, "address": address, "belt": belt, "bio": bio}.items():
         if value is not None:
-            user[key] = str(value).strip()
-    if not re.match(r"^09\d{9}$", user["phone"]):
-        raise HTTPException(status_code=400, detail="شماره موبایل معتبر نیست.")
-    if any(item["phone"] == user["phone"] and item["id"] != user["id"] for item in db["users"]):
-        raise HTTPException(status_code=409, detail="این شماره موبایل قبلاً استفاده شده است.")
+            user[key] = str(value).strip().translate(DIGITS) if key in {"phone", "nationalId", "emergencyContact"} else str(value).strip()
+    if agreementAccepted is not None:
+        user["agreementAccepted"] = str(agreementAccepted).lower() in {"true", "1", "yes", "on"}
     if avatar and avatar.filename:
         user["avatar"] = save_upload(avatar, "avatars", ("image/",))
     if removeAvatar == "true":
         user["avatar"] = ""
+    if insurancePhoto and insurancePhoto.filename:
+        user["insurancePhoto"] = save_upload(insurancePhoto, "documents", ("image/",))
+    if medicalLetterPhoto and medicalLetterPhoto.filename:
+        user["medicalLetterPhoto"] = save_upload(medicalLetterPhoto, "documents", ("image/",))
+
+    if not re.match(r"^09\d{9}$", user["phone"]):
+        raise HTTPException(status_code=400, detail="شماره موبایل معتبر نیست.")
+    if any(item["phone"] == user["phone"] and item["id"] != user["id"] for item in db["users"]):
+        raise HTTPException(status_code=409, detail="این شماره موبایل قبلاً استفاده شده است.")
+
+    if user.get("role") != "admin":
+        missing = [label for key, label in REQUIRED_PROFILE_FIELDS if not str(user.get(key, "")).strip()]
+        if not user.get("insurancePhoto"):
+            missing.append("عکس بیمه ورزشی")
+        if not user.get("medicalLetterPhoto"):
+            missing.append("عکس نامه پزشکی")
+        if not user.get("agreementAccepted"):
+            missing.append("موافقت با تعهدنامه و قوانین باشگاه")
+        if missing:
+            raise HTTPException(status_code=400, detail="تکمیل پروفایل ممکن نشد؛ موارد الزامی زیر را وارد کنید: " + "، ".join(missing))
+        if user.get("registrationStatus") in {"incomplete", "rejected"}:
+            user["registrationStatus"] = "pending"
+            user["rejectionReason"] = ""
+            user["submittedAt"] = now_iso()
+    else:
+        user["registrationStatus"] = "approved"
+
     write_db(db)
     return {"user": safe_user(user)}
+
 
 
 @app.put("/api/profile/password")
@@ -183,6 +276,7 @@ def change_password(payload: dict, current_user: dict = Depends(get_current_user
     if not user:
         raise HTTPException(status_code=404, detail="کاربر یافت نشد.")
     user["passwordHash"] = hash_password(new_password)
+    user["passwordManaged"] = True
     write_db(db)
     return {"ok": True, "message": "رمز عبور با موفقیت تغییر یافت."}
 
@@ -194,6 +288,10 @@ def enrollments(current_user: dict = Depends(get_current_user)):
 
 @app.post("/api/enrollments")
 def add_enrollment(payload: dict, current_user: dict = Depends(get_current_user)):
+    if current_user.get("role") != "admin" and current_user.get("registrationStatus") != "approved":
+        if current_user.get("registrationStatus") == "rejected":
+            raise HTTPException(status_code=403, detail="ثبت‌نام شما توسط ادمین رد شده است؛ لطفاً پروفایل را اصلاح و دوباره ارسال کنید.")
+        raise HTTPException(status_code=403, detail="تا زمانی که ادمین ثبت‌نام شما را تأیید نکند، امکان ثبت‌نام در کلاس وجود ندارد.")
     class_id, db = str(payload.get("classId", "")), read_db()
     class_item = next((item for item in db["classes"] if item["id"] == class_id), None)
     if not class_item:
@@ -235,8 +333,10 @@ def add_payment(amount: int = Form(...), month: str = Form(...), classId: str = 
         raise HTTPException(status_code=400, detail="برای پرداخت شهریه باید در این کلاس ثبت‌نام فعال داشته باشید.")
     if month_key < enrollment_month_key(enrollment.get("enrolledAt") or enrollment.get("createdAt", "")):
         raise HTTPException(status_code=400, detail="پرداخت شهریه فقط از ماه ثبت‌نام در کلاس امکان‌پذیر است.")
-    if amount < int(class_item["price"]):
-        raise HTTPException(status_code=400, detail="مبلغ شهریه از مبلغ ماهانه کلاس کمتر است.")
+    if month_key > current_month_key() + 5:
+        raise HTTPException(status_code=400, detail="شهریه حداکثر تا ۵ ماه آینده قابل پرداخت است.")
+    if amount != int(class_item["price"]):
+        raise HTTPException(status_code=400, detail="مبلغ شهریه باید دقیقاً برابر با شهریه ماهانه این کلاس باشد.")
     if any(item["userId"] == current_user["id"] and item.get("classId") == classId and item.get("monthKey") == month_key and item.get("status") != "rejected" for item in db["payments"]):
         raise HTTPException(status_code=409, detail="برای این کلاس و ماه، رسید دیگری در حال بررسی یا تایید شده است.")
     item = {"id": uid("pay"), "userId": current_user["id"], "classId": classId, "amount": amount, "month": month_label, "monthKey": month_key, "description": (description or "").strip(), "receiptName": receipt.filename or "receipt", "receiptUrl": save_upload(receipt, "receipts", ("image/", "application/pdf")), "status": "pending", "createdAt": now_iso()}
@@ -254,7 +354,7 @@ def admin_data():
 @app.get("/api/admin/summary")
 def admin_summary(current_admin: dict = Depends(get_current_admin)):
     db = read_db()
-    return {"athletes": len([item for item in db["users"] if item.get("role") != "admin"]), "classes": len(db["classes"]), "activeEnrollments": len([item for item in db["enrollments"] if item.get("status", "active") == "active"]), "pendingPayments": len([item for item in db["payments"] if item.get("status") == "pending"]), "approvedRevenue": sum(int(item.get("amount", 0)) for item in db["payments"] if item.get("status") == "approved"), "newMessages": len([item for item in db["contactMessages"] if item.get("status") == "new"])}
+    return {"athletes": len([item for item in db["users"] if item.get("role") != "admin"]), "classes": len(db["classes"]), "activeEnrollments": len([item for item in db["enrollments"] if item.get("status", "active") == "active"]), "pendingPayments": len([item for item in db["payments"] if item.get("status") == "pending"]), "approvedRevenue": sum(int(item.get("amount", 0)) for item in db["payments"] if item.get("status") == "approved"), "newMessages": len([item for item in db["contactMessages"] if item.get("status") == "new"]), "pendingRegistrations": len([item for item in db["users"] if item.get("role") != "admin" and item.get("registrationStatus") == "pending"])}
 
 
 @app.get("/api/admin/users")
@@ -268,10 +368,71 @@ def admin_users(current_admin: dict = Depends(get_current_admin)):
     return sorted(users, key=lambda item: item.get("createdAt", ""), reverse=True)
 
 
+@app.patch("/api/admin/users/{user_id}/registration")
+def review_registration(user_id: str, payload: dict, current_admin: dict = Depends(get_current_admin)):
+    status_value = str(payload.get("status", "")).strip()
+    if status_value not in {"approved", "rejected"}:
+        raise HTTPException(status_code=400, detail="وضعیت تأیید معتبر نیست.")
+    db = read_db()
+    user = next((item for item in db["users"] if item["id"] == user_id), None)
+    if not user or user.get("role") == "admin":
+        raise HTTPException(status_code=404, detail="ورزشکار یافت نشد.")
+    if user.get("registrationStatus") != "pending":
+        raise HTTPException(status_code=400, detail="این ورزشکار درخواست در انتظار تأیید ندارد.")
+    user["registrationStatus"] = status_value
+    user["rejectionReason"] = "" if status_value == "approved" else str(payload.get("reason", "")).strip() or "لطفاً اطلاعات یا مدارک خود را اصلاح و دوباره ارسال کنید."
+    user["reviewedAt"] = now_iso()
+    user["reviewedBy"] = current_admin.get("name", "ادمین باشگاه")
+    write_db(db)
+    return {"user": safe_user(user), "message": "ثبت‌نام ورزشکار تأیید شد." if status_value == "approved" else "ثبت‌نام ورزشکار رد شد."}
+
+
+@app.get("/api/admin/users/{user_id}/agreement", response_class=HTMLResponse)
+def download_athlete_agreement(user_id: str, current_admin: dict = Depends(get_current_admin)):
+    db = read_db()
+    user = next((item for item in db["users"] if item["id"] == user_id and item.get("role") != "admin"), None)
+    if not user:
+        raise HTTPException(status_code=404, detail="ورزشکار یافت نشد.")
+    html = build_agreement_html(user, bool(user.get("agreementAccepted")))
+    return HTMLResponse(content=html, headers={"Content-Disposition": 'attachment; filename="agreement-athlete.html"'})
+
+
+@app.delete("/api/admin/users/{user_id}/enrollments/{class_id}")
+def admin_remove_enrollment(user_id: str, class_id: str, current_admin: dict = Depends(get_current_admin)):
+    db = read_db()
+    user = next((item for item in db["users"] if item["id"] == user_id and item.get("role") != "admin"), None)
+    if not user:
+        raise HTTPException(status_code=404, detail="ورزشکار یافت نشد.")
+    before = len(db["enrollments"])
+    db["enrollments"] = [item for item in db["enrollments"] if not (item["userId"] == user_id and item["classId"] == class_id)]
+    if len(db["enrollments"]) == before:
+        raise HTTPException(status_code=404, detail="ثبت‌نام این ورزشکار در این کلاس یافت نشد.")
+    write_db(db)
+    return {"ok": True}
+
+
+@app.delete("/api/admin/users/{user_id}")
+def admin_delete_user(user_id: str, current_admin: dict = Depends(get_current_admin)):
+    db = read_db()
+    user = next((item for item in db["users"] if item["id"] == user_id), None)
+    if not user:
+        raise HTTPException(status_code=404, detail="ورزشکار یافت نشد.")
+    if user.get("role") == "admin":
+        raise HTTPException(status_code=400, detail="حذف حساب ادمین امکان‌پذیر نیست.")
+    urls = [user.get(key) for key in ("avatar", "insurancePhoto", "medicalLetterPhoto")]
+    urls += [item.get("receiptUrl") for item in db["payments"] if item.get("userId") == user_id]
+    db["users"] = [item for item in db["users"] if item["id"] != user_id]
+    db["enrollments"] = [item for item in db["enrollments"] if item["userId"] != user_id]
+    db["payments"] = [item for item in db["payments"] if item["userId"] != user_id]
+    write_db(db)
+    delete_uploads(urls)
+    return {"ok": True}
+
+
 @app.post("/api/admin/admins")
 def create_admin(payload: dict, current_admin: dict = Depends(get_current_admin)):
     name = str(payload.get("name", "")).strip()
-    phone = str(payload.get("phone", "")).strip()
+    phone = str(payload.get("phone", "")).strip().translate(DIGITS)
     password = str(payload.get("password", ""))
     if not name or not re.match(r"^09\d{9}$", phone) or len(password) < 8:
         raise HTTPException(status_code=400, detail="نام، شماره موبایل معتبر و رمز عبور حداقل ۸ کاراکتر الزامی است.")
@@ -389,6 +550,70 @@ def update_message(message_id: str, payload: dict, current_admin: dict = Depends
     message["status"] = payload["status"]
     write_db(db)
     return message
+
+
+def valid_player(payload: dict):
+    name = str(payload.get("name", "")).strip()
+    belt = str(payload.get("belt", "")).strip()
+    belt_color = str(payload.get("beltColor", "#17212b")).strip()
+    age_group = str(payload.get("ageGroup", "")).strip()
+    bio = str(payload.get("bio", "")).strip()
+    raw_medals = payload.get("medals", [])
+    medals = []
+    if isinstance(raw_medals, list):
+        for item in raw_medals:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("kind", "")).strip()
+            title = str(item.get("title", "")).strip()
+            if kind in {"طلا", "نقره", "برنز"} and title:
+                medals.append({"kind": kind, "title": title})
+    if not name or not belt or not re.match(r"^#[0-9a-fA-F]{6}$", belt_color):
+        raise HTTPException(status_code=400, detail="اطلاعات ورزشکار معتبر نیست.")
+    return {
+        "name": name,
+        "belt": belt,
+        "beltColor": belt_color,
+        "ageGroup": age_group,
+        "bio": bio,
+        "medals": medals,
+    }
+
+
+@app.get("/api/admin/players")
+def admin_players(current_admin: dict = Depends(get_current_admin)):
+    return read_db()["players"]
+
+
+@app.post("/api/admin/players")
+def create_player(payload: dict, current_admin: dict = Depends(get_current_admin)):
+    db = read_db()
+    item = {"id": uid("plr"), **valid_player(payload)}
+    db["players"].append(item)
+    write_db(db)
+    return item
+
+
+@app.put("/api/admin/players/{player_id}")
+def update_player(player_id: str, payload: dict, current_admin: dict = Depends(get_current_admin)):
+    db = read_db()
+    item = next((entry for entry in db["players"] if entry["id"] == player_id), None)
+    if not item:
+        raise HTTPException(status_code=404, detail="ورزشکار یافت نشد.")
+    item.update(valid_player(payload))
+    write_db(db)
+    return item
+
+
+@app.delete("/api/admin/players/{player_id}")
+def delete_player(player_id: str, current_admin: dict = Depends(get_current_admin)):
+    db = read_db()
+    left = [entry for entry in db["players"] if entry["id"] != player_id]
+    if len(left) == len(db["players"]):
+        raise HTTPException(status_code=404, detail="ورزشکار یافت نشد.")
+    db["players"] = left
+    write_db(db)
+    return {"ok": True}
 
 
 @app.put("/api/admin/settings")
