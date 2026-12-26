@@ -324,7 +324,7 @@ def payments(current_user: dict = Depends(get_current_user)):
 
 
 @app.post("/api/payments")
-def add_payment(amount: int = Form(...), month: str = Form(...), classId: str = Form(...), description: Optional[str] = Form(""), receipt: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
+def add_payment(amount: int = Form(...), month: str = Form(...), classId: str = Form(...), sessions: Optional[int] = Form(None), description: Optional[str] = Form(""), receipt: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
     db = read_db()
     month_label, month_key = fee_month(month)
     enrollment = next((item for item in db["enrollments"] if item["userId"] == current_user["id"] and item["classId"] == classId and item.get("status", "active") == "active"), None)
@@ -335,11 +335,21 @@ def add_payment(amount: int = Form(...), month: str = Form(...), classId: str = 
         raise HTTPException(status_code=400, detail="پرداخت شهریه فقط از ماه ثبت‌نام در کلاس امکان‌پذیر است.")
     if month_key > current_month_key() + 5:
         raise HTTPException(status_code=400, detail="شهریه حداکثر تا ۵ ماه آینده قابل پرداخت است.")
-    if amount != int(class_item["price"]):
-        raise HTTPException(status_code=400, detail="مبلغ شهریه باید دقیقاً برابر با شهریه ماهانه این کلاس باشد.")
-    if any(item["userId"] == current_user["id"] and item.get("classId") == classId and item.get("monthKey") == month_key and item.get("status") != "rejected" for item in db["payments"]):
+    fee_type = class_item.get("feeType", "monthly")
+    if fee_type == "session":
+        if sessions is None or sessions < 1 or sessions > 100:
+            raise HTTPException(status_code=400, detail="تعداد جلسات را به‌درستی وارد کنید (۱ تا ۱۰۰ جلسه).")
+        expected_amount = int(class_item["price"]) * sessions
+        amount_error = f"مبلغ پرداخت باید دقیقاً برابر با شهریه {sessions} جلسه باشد."
+    else:
+        sessions = None
+        expected_amount = int(class_item["price"])
+        amount_error = "مبلغ شهریه باید دقیقاً برابر با شهریه ماهانه این کلاس باشد."
+    if amount != expected_amount:
+        raise HTTPException(status_code=400, detail=amount_error)
+    if any(item["userId"] == current_user["id"] and item.get("classId") == classId and item.get("monthKey") == month_key and item.get("sessions") == sessions and item.get("status") != "rejected" for item in db["payments"]):
         raise HTTPException(status_code=409, detail="برای این کلاس و ماه، رسید دیگری در حال بررسی یا تایید شده است.")
-    item = {"id": uid("pay"), "userId": current_user["id"], "classId": classId, "amount": amount, "month": month_label, "monthKey": month_key, "description": (description or "").strip(), "receiptName": receipt.filename or "receipt", "receiptUrl": save_upload(receipt, "receipts", ("image/", "application/pdf")), "status": "pending", "createdAt": now_iso()}
+    item = {"id": uid("pay"), "userId": current_user["id"], "classId": classId, "amount": amount, "sessions": sessions, "month": month_label, "monthKey": month_key, "description": (description or "").strip(), "receiptName": receipt.filename or "receipt", "receiptUrl": save_upload(receipt, "receipts", ("image/", "application/pdf")), "status": "pending", "createdAt": now_iso()}
     db["payments"].insert(0, item)
     write_db(db)
     return item
@@ -483,6 +493,10 @@ def review_payment(payment_id: str, payload: dict, current_admin: dict = Depends
 def valid_class(payload: dict) -> dict:
     keys = ("title", "level", "coach", "days", "time", "ageRange", "description", "color")
     item = {key: str(payload.get(key, "")).strip() for key in keys}
+    fee_type = str(payload.get("feeType", "monthly")).strip()
+    if fee_type not in {"monthly", "session"}:
+        raise HTTPException(status_code=400, detail="نوع شهریه باید ماهانه یا جلسه‌ای باشد.")
+    item["feeType"] = fee_type
     try:
         item["capacity"], item["price"] = int(payload.get("capacity")), int(payload.get("price"))
     except (TypeError, ValueError):
@@ -524,14 +538,14 @@ def update_class(class_id: str, payload: dict, current_admin: dict = Depends(get
 @app.delete("/api/admin/classes/{class_id}")
 def delete_class(class_id: str, current_admin: dict = Depends(get_current_admin)):
     db = read_db()
-    if any(item["classId"] == class_id for item in db["enrollments"]):
-        raise HTTPException(status_code=400, detail="کلاس دارای ورزشکار را حذف نکنید؛ آن را ویرایش کنید.")
     classes_left = [item for item in db["classes"] if item["id"] != class_id]
     if len(classes_left) == len(db["classes"]):
         raise HTTPException(status_code=404, detail="کلاس یافت نشد.")
+    before = len(db["enrollments"])
     db["classes"] = classes_left
+    db["enrollments"] = [item for item in db["enrollments"] if item["classId"] != class_id]
     write_db(db)
-    return {"ok": True}
+    return {"ok": True, "removedEnrollments": before - len(db["enrollments"])}
 
 
 @app.get("/api/admin/messages")

@@ -191,6 +191,9 @@ def read_db():
             user["registrationStatus"] = "approved" if user.get("role") == "admin" else "incomplete"
     for enrollment in data["enrollments"]:
         enrollment.setdefault("enrolledAt", enrollment.get("createdAt", ""))
+    for cls in data["classes"]:
+        if cls.get("feeType") not in {"monthly", "session"}:
+            cls["feeType"] = "monthly"
     return data
 
 
