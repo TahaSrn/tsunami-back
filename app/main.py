@@ -22,6 +22,8 @@ app.add_middleware(
         origin
         for origin in [
             "https://tsunami-front.vercel.app",
+            "https://sunamitkd.ir",
+            "https://www.sunamitkd.ir",
             os.getenv("CLIENT_ORIGIN"),
             "http://localhost:3000",
             "http://127.0.0.1:3000",

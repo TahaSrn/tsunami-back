@@ -12,8 +12,9 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload --port 4000
 ```
 
-سرور: `http://localhost:4000`
-مستندات Swagger: `http://localhost:4000/docs`
+سرور محلی: `http://localhost:4000`
+مستندات Swagger محلی: `http://localhost:4000/docs`
+آدرس بک‌اند در هاست: `https://api.sunamitkd.ir` (مثال: `https://api.sunamitkd.ir/api/classes` و `https://api.sunamitkd.ir/docs`)
 
 ## API ها
 
