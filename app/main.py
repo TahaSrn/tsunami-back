@@ -598,7 +598,7 @@ def add_payment(background_tasks: BackgroundTasks, amount: int = Form(...), mont
         raise HTTPException(status_code=400, detail=amount_error)
     if any(item["userId"] == current_user["id"] and item.get("classId") == classId and item.get("monthKey") == month_key and item.get("sessions") == sessions and item.get("status") != "rejected" for item in db["payments"]):
         raise HTTPException(status_code=409, detail="برای این کلاس و ماه، رسید دیگری در حال بررسی یا تایید شده است.")
-    item = {"id": uid("pay"), "userId": current_user["id"], "classId": classId, "amount": amount, "sessions": sessions, "month": month_label, "monthKey": month_key, "description": clean_text(description, 500, "توضیحات"), "receiptName": receipt.filename or "receipt", "receiptUrl": save_upload(receipt, "receipts", ("image/", "application/pdf")), "status": "pending", "createdAt": now_iso()}
+    item = {"id": uid("pay"), "userId": current_user["id"], "athleteName": current_user.get("name", ""), "athletePhone": current_user.get("phone", ""), "classId": classId, "classTitle": class_item.get("title", ""), "amount": amount, "sessions": sessions, "month": month_label, "monthKey": month_key, "description": clean_text(description, 500, "توضیحات"), "receiptName": receipt.filename or "receipt", "receiptUrl": save_upload(receipt, "receipts", ("image/", "application/pdf")), "status": "pending", "createdAt": now_iso()}
     db["payments"].insert(0, item)
     write_db(db)
     background_tasks.add_task(notifications.notify_admin_new_payment, current_user.get("name", ""), amount, month_label)
@@ -680,10 +680,15 @@ def admin_delete_user(user_id: str, current_admin: dict = Depends(get_current_ad
     if user.get("role") == "admin":
         raise HTTPException(status_code=400, detail="حذف حساب ادمین امکان‌پذیر نیست.")
     urls = [user.get(key) for key in ("avatar", "insurancePhoto", "medicalLetterPhoto")]
-    urls += [item.get("receiptUrl") for item in db["payments"] if item.get("userId") == user_id]
+    class_titles = {item["id"]: item.get("title", "") for item in db["classes"]}
+    for payment in db["payments"]:
+        if payment.get("userId") == user_id:
+            payment.setdefault("athleteName", user.get("name", ""))
+            payment.setdefault("athletePhone", user.get("phone", ""))
+            payment.setdefault("classTitle", class_titles.get(payment.get("classId"), "کلاس نامشخص"))
     db["users"] = [item for item in db["users"] if item["id"] != user_id]
     db["enrollments"] = [item for item in db["enrollments"] if item["userId"] != user_id]
-    db["payments"] = [item for item in db["payments"] if item["userId"] != user_id]
+    # رسیدها و فایل‌های آن‌ها پس از حذف ورزشکار حفظ می‌شوند
     write_db(db)
     delete_uploads(urls)
     return {"ok": True}
@@ -752,7 +757,7 @@ def create_admin(payload: dict, current_admin: dict = Depends(get_current_admin)
 @app.get("/api/admin/payments")
 def admin_payments(current_admin: dict = Depends(get_current_admin)):
     db, users, class_items = admin_data()
-    return sorted([{**item, "athleteName": users.get(item["userId"], {}).get("name", "کاربر حذف‌شده"), "athletePhone": users.get(item["userId"], {}).get("phone", ""), "classTitle": class_items.get(item.get("classId"), {}).get("title", "کلاس نامشخص")} for item in db["payments"]], key=lambda item: item.get("createdAt", ""), reverse=True)
+    return sorted([{**item, "athleteName": item.get("athleteName") or users.get(item["userId"], {}).get("name", "کاربر حذف‌شده"), "athletePhone": item.get("athletePhone") or users.get(item["userId"], {}).get("phone", ""), "classTitle": item.get("classTitle") or class_items.get(item.get("classId"), {}).get("title", "کلاس نامشخص")} for item in db["payments"]], key=lambda item: item.get("createdAt", ""), reverse=True)
 
 
 @app.patch("/api/admin/payments/{payment_id}")
@@ -819,6 +824,10 @@ def delete_class(class_id: str, current_admin: dict = Depends(get_current_admin)
     classes_left = [item for item in db["classes"] if item["id"] != class_id]
     if len(classes_left) == len(db["classes"]):
         raise HTTPException(status_code=404, detail="کلاس یافت نشد.")
+    class_title = next((c.get("title", "کلاس نامشخص") for c in db["classes"] if c["id"] == class_id), "کلاس نامشخص")
+    for payment in db["payments"]:
+        if payment.get("classId") == class_id:
+            payment.setdefault("classTitle", class_title)
     before = len(db["enrollments"])
     db["classes"] = classes_left
     db["enrollments"] = [item for item in db["enrollments"] if item["classId"] != class_id]
