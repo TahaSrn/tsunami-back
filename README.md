@@ -34,7 +34,8 @@ uvicorn app.main:app --reload --port 4000
 
 ## ذخیره‌سازی
 
-- داده‌ها: `data/db.json`
+- داده‌ها: `data/db.sqlite3` (SQLite با حالت WAL و تراکنش امن برای دسترسی همزمان)
+  - اگر فایل قدیمی `data/db.json` موجود باشد، در نخستین اجرا به‌طور خودکار به SQLite منتقل می‌شود و یک کپی پشتیبان به نام `data/db.json.bak` نگهداری می‌شود.
 - فایل‌ها: `uploads/avatars` , `uploads/receipts`
 ## پنل مدیر
 

@@ -1,6 +1,8 @@
 from datetime import datetime
 from html import escape
 
+from .db import TEHRAN_TZ
+
 AGREEMENT_TITLE = "تعهدنامه ورزشکار و آیین‌نامه پذیرش باشگاه تکواندو سونامی"
 
 AGREEMENT_CLAUSES = [
@@ -27,9 +29,12 @@ def build_agreement_html(user: dict, signed: bool) -> str:
     ]
     raw_date = user.get("submittedAt") or user.get("createdAt") or ""
     try:
-        date_text = datetime.fromisoformat(raw_date.replace("Z", "+00:00")).strftime("%Y/%m/%d")
+        date = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+        if date.tzinfo is not None:
+            date = date.astimezone(TEHRAN_TZ)
+        date_text = date.strftime("%Y/%m/%d")
     except Exception:
-        date_text = datetime.now().strftime("%Y/%m/%d")
+        date_text = datetime.now(TEHRAN_TZ).strftime("%Y/%m/%d")
     ltr = {"کد ملی", "شماره موبایل", "شماره تماس اضطراری"}
     info_html = "".join(
         f'<div><b>{escape(label)}:</b><span dir="{"ltr" if label in ltr else "rtl"}">{escape(str(value or "-"))}</span></div>'

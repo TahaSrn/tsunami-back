@@ -1,21 +1,34 @@
 import os
 import re
-from datetime import datetime
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import notifications, otp as otp_service
 from .agreement import build_agreement_html
 from .auth import create_token, get_current_admin, get_current_user, hash_password, safe_user, verify_password
 from .db import BASE_DIR, UPLOADS_DIR, ensure_db, now_iso, read_db, uid, write_db
+from .jalali import MONTHS, current_month_key, enrollment_month_key
 
 load_dotenv(BASE_DIR / ".env")
-app = FastAPI(title="Tsunami TKD Backend")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    scheduler_task = notifications.start_scheduler()
+    try:
+        yield
+    finally:
+        await notifications.stop_scheduler(scheduler_task)
+
+
+app = FastAPI(title="Tsunami TKD Backend", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -37,7 +50,6 @@ app.add_middleware(
 ensure_db()
 app.mount("/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
 
-MONTHS = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"]
 DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
 
@@ -45,7 +57,7 @@ def save_upload(file: UploadFile, folder: str, allowed: tuple[str, ...]) -> str:
     if not file.filename or not any((file.content_type or "").lower().startswith(prefix) for prefix in allowed):
         raise HTTPException(status_code=400, detail="فایل یا فرمت آن معتبر نیست.")
     data = file.file.read()
-    if len(data) > (5 if folder == "receipts" else 2) * 1024 * 1024:
+    if len(data) > (5 if folder in {"receipts", "players", "achievements"} else 2) * 1024 * 1024:
         raise HTTPException(status_code=400, detail="حجم فایل بیش از حد مجاز است.")
     directory = UPLOADS_DIR / folder
     directory.mkdir(parents=True, exist_ok=True)
@@ -72,25 +84,6 @@ def fee_month(value: str) -> tuple[str, int]:
     if len(parts) != 2 or parts[0] not in MONTHS or not parts[1].isdigit() or not 1300 <= int(parts[1]) <= 1600:
         raise HTTPException(status_code=400, detail="ماه شهریه را به‌درستی انتخاب کنید.")
     return f"{parts[0]} {int(parts[1])}", int(parts[1]) * 12 + MONTHS.index(parts[0]) + 1
-
-
-def enrollment_month_key(value: str) -> int:
-    try:
-        date = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except Exception:
-        return 0
-    starts = [(3, 21), (4, 21), (5, 22), (6, 22), (7, 23), (8, 23), (9, 23), (10, 23), (11, 22), (12, 22), (1, 21), (2, 20)]
-    order = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2]
-    def pos(month_day: tuple[int, int]) -> int:
-        return order.index(month_day[0]) * 100 + month_day[1]
-    current = (date.month, date.day)
-    matches = [i for i, start in enumerate(starts) if pos(start) <= pos(current)]
-    index = (matches[-1] if matches else 11) + 1
-    return (date.year - (621 if current >= (3, 21) else 622)) * 12 + index
-
-
-def current_month_key() -> int:
-    return enrollment_month_key(datetime.now().isoformat())
 
 
 def bootstrap_admin():
@@ -150,6 +143,11 @@ def players():
     return read_db()["players"]
 
 
+@app.get("/api/club-achievements")
+def club_achievements():
+    return read_db()["clubAchievements"]
+
+
 @app.post("/api/contact")
 def contact(payload: dict):
     name, phone, message = (str(payload.get(key, "")).strip() for key in ("name", "phone", "message"))
@@ -161,15 +159,39 @@ def contact(payload: dict):
     return {"ok": True, "message": "پیام شما با موفقیت ثبت شد."}
 
 
+@app.post("/api/auth/otp/request")
+def request_otp(payload: dict):
+    purpose = str(payload.get("purpose", "")).strip()
+    phone = str(payload.get("phone", "")).strip().translate(DIGITS)
+    if purpose not in {"register", "login"}:
+        raise HTTPException(status_code=400, detail="نوع درخواست کد تایید معتبر نیست.")
+    if not re.match(r"^09\d{9}$", phone):
+        raise HTTPException(status_code=400, detail="شماره موبایل معتبر نیست. مثال: 09123456789")
+    exists = any(user["phone"] == phone for user in read_db()["users"])
+    if purpose == "register" and exists:
+        raise HTTPException(status_code=409, detail="این شماره موبایل قبلاً ثبت شده است.")
+    if purpose == "login" and not exists:
+        raise HTTPException(status_code=404, detail="حسابی با این شماره موبایل یافت نشد؛ ابتدا ثبت‌نام کنید.")
+    try:
+        return otp_service.create_otp(phone, purpose)
+    except otp_service.OtpError as error:
+        raise HTTPException(status_code=error.status_code, detail=error.detail)
+
+
 @app.post("/api/auth/register")
 def register(payload: dict):
-    name, phone, password = str(payload.get("name", "")).strip(), str(payload.get("phone", "")).strip().translate(DIGITS), str(payload.get("password", ""))
-    if not name or not re.match(r"^09\d{9}$", phone) or len(password) < 4:
-        raise HTTPException(status_code=400, detail="نام، شماره موبایل معتبر و رمز عبور حداقل ۴ کاراکتر الزامی است.")
+    name, phone = str(payload.get("name", "")).strip(), str(payload.get("phone", "")).strip().translate(DIGITS)
+    code = str(payload.get("code", "")).strip().translate(DIGITS)
+    if not name or not re.match(r"^09\d{9}$", phone):
+        raise HTTPException(status_code=400, detail="نام و شماره موبایل معتبر الزامی است.")
     db = read_db()
     if any(user["phone"] == phone for user in db["users"]):
         raise HTTPException(status_code=409, detail="این شماره موبایل قبلاً ثبت شده است.")
-    user = {"id": uid("usr"), "name": name, "phone": phone, "email": str(payload.get("email", "")).strip(), "passwordHash": hash_password(password), "role": "athlete", "birthDate": "", "nationalId": "", "gender": "", "emergencyContact": "", "address": "", "belt": "", "avatar": "", "bio": "", "insurancePhoto": "", "medicalLetterPhoto": "", "agreementAccepted": False, "registrationStatus": "incomplete", "rejectionReason": "", "createdAt": now_iso()}
+    try:
+        otp_service.verify_otp(phone, "register", code)
+    except otp_service.OtpError as error:
+        raise HTTPException(status_code=error.status_code, detail=error.detail)
+    user = {"id": uid("usr"), "name": name, "phone": phone, "email": str(payload.get("email", "")).strip(), "passwordHash": "", "role": "athlete", "birthDate": "", "nationalId": "", "gender": "", "emergencyContact": "", "address": "", "belt": "", "avatar": "", "bio": "", "insurancePhoto": "", "medicalLetterPhoto": "", "agreementAccepted": False, "registrationStatus": "incomplete", "rejectionReason": "", "createdAt": now_iso()}
     db["users"].append(user)
     write_db(db)
     return {"token": create_token(user), "user": safe_user(user)}
@@ -177,10 +199,22 @@ def register(payload: dict):
 
 @app.post("/api/auth/login")
 def login(payload: dict):
-    phone, password = str(payload.get("phone", "")).strip().translate(DIGITS), str(payload.get("password", ""))
+    phone = str(payload.get("phone", "")).strip().translate(DIGITS)
+    code = str(payload.get("code", "")).strip().translate(DIGITS)
+    password = str(payload.get("password", ""))
     user = next((item for item in read_db()["users"] if item["phone"] == phone), None)
-    if not user or not verify_password(password, user.get("passwordHash", "")):
-        raise HTTPException(status_code=401, detail="شماره موبایل یا رمز عبور نادرست است.")
+    if code:
+        if not user:
+            raise HTTPException(status_code=404, detail="حسابی با این شماره موبایل یافت نشد؛ ابتدا ثبت‌نام کنید.")
+        try:
+            otp_service.verify_otp(phone, "login", code)
+        except otp_service.OtpError as error:
+            raise HTTPException(status_code=error.status_code, detail=error.detail)
+    elif password:
+        if not user or not verify_password(password, user.get("passwordHash", "")):
+            raise HTTPException(status_code=401, detail="شماره موبایل یا رمز عبور نادرست است.")
+    else:
+        raise HTTPException(status_code=400, detail="کد تایید الزامی است.")
     return {"token": create_token(user), "user": safe_user(user)}
 
 
@@ -203,6 +237,7 @@ REQUIRED_PROFILE_FIELDS = [
 
 @app.put("/api/profile")
 def profile(
+    background_tasks: BackgroundTasks,
     name: Optional[str] = Form(None),
     phone: Optional[str] = Form(None),
     email: Optional[str] = Form(None),
@@ -222,6 +257,7 @@ def profile(
 ):
     db = read_db()
     user = next((item for item in db["users"] if item["id"] == current_user["id"]), None)
+    became_pending = False
     for key, value in {"name": name, "phone": phone, "email": email, "birthDate": birthDate, "nationalId": nationalId, "gender": gender, "emergencyContact": emergencyContact, "address": address, "belt": belt, "bio": bio}.items():
         if value is not None:
             user[key] = str(value).strip().translate(DIGITS) if key in {"phone", "nationalId", "emergencyContact"} else str(value).strip()
@@ -255,10 +291,13 @@ def profile(
             user["registrationStatus"] = "pending"
             user["rejectionReason"] = ""
             user["submittedAt"] = now_iso()
+            became_pending = True
     else:
         user["registrationStatus"] = "approved"
 
     write_db(db)
+    if became_pending:
+        background_tasks.add_task(notifications.notify_admin_new_registration, user.get("name", ""), user.get("phone", ""))
     return {"user": safe_user(user)}
 
 
@@ -326,7 +365,7 @@ def payments(current_user: dict = Depends(get_current_user)):
 
 
 @app.post("/api/payments")
-def add_payment(amount: int = Form(...), month: str = Form(...), classId: str = Form(...), sessions: Optional[int] = Form(None), description: Optional[str] = Form(""), receipt: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
+def add_payment(background_tasks: BackgroundTasks, amount: int = Form(...), month: str = Form(...), classId: str = Form(...), sessions: Optional[int] = Form(None), description: Optional[str] = Form(""), receipt: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
     db = read_db()
     month_label, month_key = fee_month(month)
     enrollment = next((item for item in db["enrollments"] if item["userId"] == current_user["id"] and item["classId"] == classId and item.get("status", "active") == "active"), None)
@@ -354,6 +393,7 @@ def add_payment(amount: int = Form(...), month: str = Form(...), classId: str = 
     item = {"id": uid("pay"), "userId": current_user["id"], "classId": classId, "amount": amount, "sessions": sessions, "month": month_label, "monthKey": month_key, "description": (description or "").strip(), "receiptName": receipt.filename or "receipt", "receiptUrl": save_upload(receipt, "receipts", ("image/", "application/pdf")), "status": "pending", "createdAt": now_iso()}
     db["payments"].insert(0, item)
     write_db(db)
+    background_tasks.add_task(notifications.notify_admin_new_payment, current_user.get("name", ""), amount, month_label)
     return item
 
 
@@ -573,7 +613,7 @@ def valid_player(payload: dict):
     belt = str(payload.get("belt", "")).strip()
     belt_color = str(payload.get("beltColor", "#17212b")).strip()
     age_group = str(payload.get("ageGroup", "")).strip()
-    bio = str(payload.get("bio", "")).strip()
+    photo = str(payload.get("photo", "")).strip()
     raw_medals = payload.get("medals", [])
     medals = []
     if isinstance(raw_medals, list):
@@ -586,12 +626,14 @@ def valid_player(payload: dict):
                 medals.append({"kind": kind, "title": title})
     if not name or not belt or not re.match(r"^#[0-9a-fA-F]{6}$", belt_color):
         raise HTTPException(status_code=400, detail="اطلاعات ورزشکار معتبر نیست.")
+    if photo and not photo.startswith("/uploads/"):
+        raise HTTPException(status_code=400, detail="مسیر عکس ورزشکار معتبر نیست.")
     return {
         "name": name,
         "belt": belt,
         "beltColor": belt_color,
         "ageGroup": age_group,
-        "bio": bio,
+        "photo": photo,
         "medals": medals,
     }
 
@@ -616,7 +658,35 @@ def update_player(player_id: str, payload: dict, current_admin: dict = Depends(g
     item = next((entry for entry in db["players"] if entry["id"] == player_id), None)
     if not item:
         raise HTTPException(status_code=404, detail="ورزشکار یافت نشد.")
+    old_photo = item.get("photo", "")
     item.update(valid_player(payload))
+    if old_photo != item.get("photo"):
+        delete_uploads([old_photo])
+    write_db(db)
+    return item
+
+
+@app.post("/api/admin/players/{player_id}/photo")
+def upload_player_photo(player_id: str, photo: UploadFile = File(...), current_admin: dict = Depends(get_current_admin)):
+    db = read_db()
+    item = next((entry for entry in db["players"] if entry["id"] == player_id), None)
+    if not item:
+        raise HTTPException(status_code=404, detail="ورزشکار یافت نشد.")
+    url = save_upload(photo, "players", ("image/",))
+    delete_uploads([item.get("photo", "")])
+    item["photo"] = url
+    write_db(db)
+    return item
+
+
+@app.delete("/api/admin/players/{player_id}/photo")
+def delete_player_photo(player_id: str, current_admin: dict = Depends(get_current_admin)):
+    db = read_db()
+    item = next((entry for entry in db["players"] if entry["id"] == player_id), None)
+    if not item:
+        raise HTTPException(status_code=404, detail="ورزشکار یافت نشد.")
+    delete_uploads([item.get("photo", "")])
+    item["photo"] = ""
     write_db(db)
     return item
 
@@ -624,10 +694,75 @@ def update_player(player_id: str, payload: dict, current_admin: dict = Depends(g
 @app.delete("/api/admin/players/{player_id}")
 def delete_player(player_id: str, current_admin: dict = Depends(get_current_admin)):
     db = read_db()
-    left = [entry for entry in db["players"] if entry["id"] != player_id]
-    if len(left) == len(db["players"]):
+    target = next((entry for entry in db["players"] if entry["id"] == player_id), None)
+    if not target:
         raise HTTPException(status_code=404, detail="ورزشکار یافت نشد.")
-    db["players"] = left
+    delete_uploads([target.get("photo", "")])
+    db["players"] = [entry for entry in db["players"] if entry["id"] != player_id]
+    write_db(db)
+    return {"ok": True}
+
+
+def valid_club_achievement(payload: dict):
+    title = str(payload.get("title", "")).strip()
+    year = str(payload.get("year", "")).strip()
+    photo = str(payload.get("photo", "")).strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="عنوان افتخار الزامی است.")
+    if photo and not photo.startswith("/uploads/"):
+        raise HTTPException(status_code=400, detail="مسیر عکس افتخار معتبر نیست.")
+    return {"title": title, "year": year, "photo": photo}
+
+
+@app.get("/api/admin/club-achievements")
+def admin_club_achievements(current_admin: dict = Depends(get_current_admin)):
+    return read_db()["clubAchievements"]
+
+
+@app.post("/api/admin/club-achievements")
+def create_club_achievement(payload: dict, current_admin: dict = Depends(get_current_admin)):
+    db = read_db()
+    item = {"id": uid("cach"), **valid_club_achievement(payload)}
+    db["clubAchievements"].append(item)
+    write_db(db)
+    return item
+
+
+@app.put("/api/admin/club-achievements/{achievement_id}")
+def update_club_achievement(achievement_id: str, payload: dict, current_admin: dict = Depends(get_current_admin)):
+    db = read_db()
+    item = next((entry for entry in db["clubAchievements"] if entry["id"] == achievement_id), None)
+    if not item:
+        raise HTTPException(status_code=404, detail="افتخار یافت نشد.")
+    old_photo = item.get("photo", "")
+    item.update(valid_club_achievement(payload))
+    if old_photo != item.get("photo"):
+        delete_uploads([old_photo])
+    write_db(db)
+    return item
+
+
+@app.post("/api/admin/club-achievements/{achievement_id}/photo")
+def upload_club_achievement_photo(achievement_id: str, photo: UploadFile = File(...), current_admin: dict = Depends(get_current_admin)):
+    db = read_db()
+    item = next((entry for entry in db["clubAchievements"] if entry["id"] == achievement_id), None)
+    if not item:
+        raise HTTPException(status_code=404, detail="افتخار یافت نشد.")
+    url = save_upload(photo, "achievements", ("image/",))
+    delete_uploads([item.get("photo", "")])
+    item["photo"] = url
+    write_db(db)
+    return item
+
+
+@app.delete("/api/admin/club-achievements/{achievement_id}")
+def delete_club_achievement(achievement_id: str, current_admin: dict = Depends(get_current_admin)):
+    db = read_db()
+    target = next((entry for entry in db["clubAchievements"] if entry["id"] == achievement_id), None)
+    if not target:
+        raise HTTPException(status_code=404, detail="افتخار یافت نشد.")
+    delete_uploads([target.get("photo", "")])
+    db["clubAchievements"] = [entry for entry in db["clubAchievements"] if entry["id"] != achievement_id]
     write_db(db)
     return {"ok": True}
 

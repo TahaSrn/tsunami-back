@@ -34,7 +34,9 @@ def create_token(user: dict) -> str:
 
 
 def safe_user(user: dict) -> dict:
-    return {k: v for k, v in user.items() if k != "passwordHash"}
+    data = {k: v for k, v in user.items() if k != "passwordHash"}
+    data["hasPassword"] = bool(user.get("passwordHash"))
+    return data
 
 
 def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
