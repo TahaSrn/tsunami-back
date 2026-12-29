@@ -481,6 +481,35 @@ def admin_delete_user(user_id: str, current_admin: dict = Depends(get_current_ad
     return {"ok": True}
 
 
+MAIN_ADMIN_PHONE = "09304130229"
+
+
+@app.get("/api/admin/admins")
+def admin_admins(current_admin: dict = Depends(get_current_admin)):
+    db = read_db()
+    admins = [
+        {"id": item["id"], "name": item.get("name", ""), "phone": item.get("phone", ""), "avatar": item.get("avatar", ""), "createdAt": item.get("createdAt", "")}
+        for item in db["users"] if item.get("role") == "admin"
+    ]
+    return sorted(admins, key=lambda item: item["phone"] != MAIN_ADMIN_PHONE)
+
+
+@app.delete("/api/admin/admins/{admin_id}")
+def delete_admin(admin_id: str, current_admin: dict = Depends(get_current_admin)):
+    if current_admin.get("phone") != MAIN_ADMIN_PHONE:
+        raise HTTPException(status_code=403, detail="شما این دسترسی را ندارید.")
+    db = read_db()
+    target = next((item for item in db["users"] if item["id"] == admin_id and item.get("role") == "admin"), None)
+    if not target:
+        raise HTTPException(status_code=404, detail="ادمین یافت نشد.")
+    if target.get("phone") == MAIN_ADMIN_PHONE:
+        raise HTTPException(status_code=400, detail="حذف ادمین اصلی امکان‌پذیر نیست.")
+    db["users"] = [item for item in db["users"] if item["id"] != admin_id]
+    write_db(db)
+    delete_uploads([target.get("avatar", "")])
+    return {"ok": True}
+
+
 @app.post("/api/admin/admins")
 def create_admin(payload: dict, current_admin: dict = Depends(get_current_admin)):
     name = str(payload.get("name", "")).strip()
