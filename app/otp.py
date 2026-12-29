@@ -5,6 +5,7 @@ import os
 import secrets
 from datetime import datetime, timezone
 
+from .auth import JWT_SECRET
 from .db import delete_meta, get_meta, set_meta
 from .sms import SmsError, send_pattern
 
@@ -30,7 +31,7 @@ def _meta_key(phone: str, purpose: str) -> str:
 
 
 def _code_hash(phone: str, purpose: str, code: str) -> str:
-    secret = os.getenv("JWT_SECRET", "tsunami-dev-secret-change-me").encode("utf-8")
+    secret = JWT_SECRET.encode("utf-8")
     message = f"{purpose}:{phone}:{code}".encode("utf-8")
     return hmac.new(secret, message, hashlib.sha256).hexdigest()
 

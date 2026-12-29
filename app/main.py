@@ -1,13 +1,16 @@
 import os
 import re
+import threading
+import time
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import notifications, otp as otp_service
@@ -17,6 +20,85 @@ from .db import BASE_DIR, UPLOADS_DIR, ensure_db, now_iso, read_db, uid, write_d
 from .jalali import MONTHS, current_month_key, enrollment_month_key
 
 load_dotenv(BASE_DIR / ".env")
+
+MAIN_ADMIN_PHONE = os.getenv("MAIN_ADMIN_PHONE", "09304130229").strip() or "09304130229"
+ENABLE_DOCS = os.getenv("ENABLE_DOCS", "0").strip().lower() in {"1", "true", "yes"}
+ALLOWED_ORIGINS = [
+    origin
+    for origin in [
+        "https://tsunami-front.vercel.app",
+        "https://sunamitkd.ir",
+        "https://www.sunamitkd.ir",
+        os.getenv("CLIENT_ORIGIN"),
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
+    if origin
+]
+
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+}
+CSP_API = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+CSP_UPLOADS = "default-src 'none'; img-src 'self' data:; sandbox"
+CSP_AGREEMENT = (
+    "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; "
+    "font-src https://fonts.gstatic.com; "
+    "script-src 'sha256-MguIPR6qNR8D3B+eAlK+bIRTZe8t3wkOY4B/56Me9FU='; "
+    "frame-ancestors 'none'; base-uri 'none'"
+)
+
+RATE_LIMITS = {
+    "read": (600, 60),
+    "otp": (10, 600),
+    "auth": (20, 300),
+    "contact": (5, 600),
+    "upload": (30, 600),
+    "write": (120, 300),
+}
+_rate_buckets: dict[tuple, deque] = {}
+_rate_lock = threading.Lock()
+
+
+def client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()[:64] or "unknown"
+    return request.client.host if request.client else "unknown"
+
+
+def rate_limit(key: tuple, limit: int, window: int) -> int | None:
+    now = time.monotonic()
+    with _rate_lock:
+        if len(_rate_buckets) > 10000:
+            for bucket_key in [k for k, dq in _rate_buckets.items() if not dq or dq[-1] + window < now]:
+                _rate_buckets.pop(bucket_key, None)
+        bucket = _rate_buckets.setdefault(key, deque())
+        while bucket and bucket[0] <= now - window:
+            bucket.popleft()
+        if len(bucket) >= limit:
+            return max(1, int(bucket[0] + window - now))
+        bucket.append(now)
+        return None
+
+
+def rate_bucket(method: str, path: str, content_type: str) -> str:
+    if method in {"GET", "HEAD", "OPTIONS"}:
+        return "read"
+    if path == "/api/auth/otp/request":
+        return "otp"
+    if path in {"/api/auth/login", "/api/auth/register"}:
+        return "auth"
+    if path == "/api/contact":
+        return "contact"
+    if content_type.startswith("multipart/form-data") or "/photo" in path:
+        return "upload"
+    return "write"
 
 
 @asynccontextmanager
@@ -28,40 +110,155 @@ async def lifespan(_app: FastAPI):
         await notifications.stop_scheduler(scheduler_task)
 
 
-app = FastAPI(title="Tsunami TKD Backend", lifespan=lifespan)
+app = FastAPI(
+    title="Tsunami TKD Backend",
+    lifespan=lifespan,
+    docs_url="/docs" if ENABLE_DOCS else None,
+    redoc_url="/redoc" if ENABLE_DOCS else None,
+    openapi_url="/openapi.json" if ENABLE_DOCS else None,
+)
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        origin
-        for origin in [
-            "https://tsunami-front.vercel.app",
-            "https://sunamitkd.ir",
-            "https://www.sunamitkd.ir",
-            os.getenv("CLIENT_ORIGIN"),
-            "http://localhost:3000",
-            "http://127.0.0.1:3000",
-        ]
-        if origin
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+    max_age=600,
 )
+
+
+@app.middleware("http")
+async def security_middleware(request: Request, call_next):
+    method, path = request.method.upper(), request.url.path
+    content_type = (request.headers.get("content-type") or "").lower()
+
+    if method in {"POST", "PUT", "PATCH", "DELETE"}:
+        origin = request.headers.get("origin")
+        if origin and origin not in ALLOWED_ORIGINS:
+            response = JSONResponse({"detail": "مبدأ درخواست معتبر نیست."}, status_code=403)
+            for key, value in SECURITY_HEADERS.items():
+                response.headers[key] = value
+            response.headers["Content-Security-Policy"] = CSP_API
+            return response
+
+    if method in {"POST", "PUT", "PATCH"} and content_type.startswith("application/json"):
+        length = request.headers.get("content-length")
+        if length and length.isdigit() and int(length) > 256 * 1024:
+            response = JSONResponse({"detail": "حجم درخواست بیش از حد مجاز است."}, status_code=413)
+            for key, value in SECURITY_HEADERS.items():
+                response.headers[key] = value
+            response.headers["Content-Security-Policy"] = CSP_API
+            return response
+
+    limit, window = RATE_LIMITS[rate_bucket(method, path, content_type)]
+    retry = rate_limit((client_ip(request), rate_bucket(method, path, content_type)), limit, window)
+    if retry is not None:
+        response = JSONResponse({"detail": "تعداد درخواست‌ها بیش از حد مجاز است؛ لطفاً کمی صبر کنید."}, status_code=429, headers={"Retry-After": str(retry)})
+        for key, value in SECURITY_HEADERS.items():
+            response.headers[key] = value
+        response.headers["Content-Security-Policy"] = CSP_API
+        return response
+
+    response = await call_next(request)
+    for key, value in SECURITY_HEADERS.items():
+        response.headers[key] = value
+    if path.startswith("/uploads/"):
+        response.headers["Content-Security-Policy"] = CSP_UPLOADS
+    elif path.startswith("/api/admin/users/") and path.endswith("/agreement"):
+        response.headers["Content-Security-Policy"] = CSP_AGREEMENT
+        response.headers["Content-Disposition"] = 'attachment; filename="agreement-athlete.html"'
+    else:
+        response.headers["Content-Security-Policy"] = CSP_API
+    return response
+
+
 ensure_db()
-app.mount("/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
+
+
+class SecureStaticFiles(StaticFiles):
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Content-Security-Policy"] = CSP_UPLOADS
+        return response
+
+
+app.mount("/uploads", SecureStaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
 
 DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
 
+def clean_text(value, max_len: int, label: str = "مقدار") -> str:
+    if value is None:
+        text = ""
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        raise HTTPException(status_code=400, detail=f"{label} معتبر نیست.")
+    if len(text) > max_len:
+        raise HTTPException(status_code=400, detail=f"طول {label} بیش از حد مجاز است.")
+    if any(ord(char) < 32 and char not in "\t\n\r" for char in text):
+        raise HTTPException(status_code=400, detail=f"{label} شامل کاراکترهای نامعتبر است.")
+    return text
+
+
+MAX_UPLOAD_BYTES = {
+    "avatars": 2 * 1024 * 1024,
+    "documents": 2 * 1024 * 1024,
+    "receipts": 5 * 1024 * 1024,
+    "players": 5 * 1024 * 1024,
+    "achievements": 5 * 1024 * 1024,
+}
+IMAGE_MIMES = {"jpg": "image/jpeg", "png": "image/png", "gif": "image/gif", "webp": "image/webp", "bmp": "image/bmp"}
+
+
+def detect_image_ext(data: bytes) -> Optional[str]:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if data.startswith(b"BM"):
+        return "bmp"
+    return None
+
+
 def save_upload(file: UploadFile, folder: str, allowed: tuple[str, ...]) -> str:
-    if not file.filename or not any((file.content_type or "").lower().startswith(prefix) for prefix in allowed):
+    if not file.filename:
         raise HTTPException(status_code=400, detail="فایل یا فرمت آن معتبر نیست.")
-    data = file.file.read()
-    if len(data) > (5 if folder in {"receipts", "players", "achievements"} else 2) * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="حجم فایل بیش از حد مجاز است.")
+    limit = MAX_UPLOAD_BYTES.get(folder, 2 * 1024 * 1024)
+    chunks, total = [], 0
+    while True:
+        chunk = file.file.read(64 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(status_code=400, detail="حجم فایل بیش از حد مجاز است.")
+        chunks.append(chunk)
+    data = b"".join(chunks)
+    if not data:
+        raise HTTPException(status_code=400, detail="فایل خالی است.")
+    declared = (file.content_type or "").split(";")[0].strip().lower()
+    ext = detect_image_ext(data)
+    if ext and any(prefix == "image/" for prefix in allowed):
+        mime = IMAGE_MIMES[ext]
+        if declared and declared not in {"application/octet-stream", mime, "image/jpg"}:
+            raise HTTPException(status_code=400, detail="نوع اعلام‌شده فایل با محتوای آن مطابقت ندارد.")
+    elif "application/pdf" in allowed and data.startswith(b"%PDF-") and b"%%EOF" in data[-1024:]:
+        if declared and declared not in {"application/octet-stream", "application/pdf"}:
+            raise HTTPException(status_code=400, detail="نوع اعلام‌شده فایل با محتوای آن مطابقت ندارد.")
+        ext = "pdf"
+    else:
+        raise HTTPException(status_code=400, detail="فقط فایل‌های تصویری معتبر (JPG، PNG، WebP، GIF، BMP) و PDF برای رسید مجاز هستند.")
     directory = UPLOADS_DIR / folder
     directory.mkdir(parents=True, exist_ok=True)
-    name = f"{uid('file')}{Path(file.filename).suffix.lower() or '.bin'}"
+    name = f"{uid('file')}.{ext}"
     (directory / name).write_bytes(data)
     return f"/uploads/{folder}/{name}"
 
@@ -110,9 +307,7 @@ def bootstrap_admin():
         return
     if any(user.get("role") == "admin" for user in db["users"]):
         return
-    if db["users"]:
-        db["users"][0]["role"] = "admin"
-        write_db(db)
+    raise RuntimeError("هیچ ادمینی تعریف نشده است؛ ADMIN_PHONE و ADMIN_PASSWORD را در فایل .env تنظیم کنید.")
 
 
 bootstrap_admin()
@@ -150,9 +345,13 @@ def club_achievements():
 
 @app.post("/api/contact")
 def contact(payload: dict):
-    name, phone, message = (str(payload.get(key, "")).strip() for key in ("name", "phone", "message"))
+    name = clean_text(payload.get("name"), 100, "نام")
+    phone = clean_text(payload.get("phone"), 20, "شماره تماس")
+    message = clean_text(payload.get("message"), 2000, "پیام")
     if not name or not phone or not message:
         raise HTTPException(status_code=400, detail="نام، شماره تماس و پیام الزامی است.")
+    if not re.match(r"^09\d{9}$", phone.translate(DIGITS)):
+        raise HTTPException(status_code=400, detail="شماره تماس معتبر نیست.")
     db = read_db()
     db["contactMessages"].insert(0, {"id": uid("msg"), "name": name, "phone": phone, "message": message, "createdAt": now_iso(), "status": "new"})
     write_db(db)
@@ -161,12 +360,15 @@ def contact(payload: dict):
 
 @app.post("/api/auth/otp/request")
 def request_otp(payload: dict):
-    purpose = str(payload.get("purpose", "")).strip()
-    phone = str(payload.get("phone", "")).strip().translate(DIGITS)
+    purpose = clean_text(payload.get("purpose"), 20, "نوع درخواست")
+    phone = clean_text(payload.get("phone"), 20, "شماره موبایل").translate(DIGITS)
     if purpose not in {"register", "login"}:
         raise HTTPException(status_code=400, detail="نوع درخواست کد تایید معتبر نیست.")
     if not re.match(r"^09\d{9}$", phone):
         raise HTTPException(status_code=400, detail="شماره موبایل معتبر نیست. مثال: 09123456789")
+    retry = rate_limit((f"otp_phone:{purpose}", phone), 5, 3600)
+    if retry is not None:
+        raise HTTPException(status_code=429, detail="تعداد درخواست کد برای این شماره بیش از حد مجاز است؛ لطفاً بعداً تلاش کنید.")
     exists = any(user["phone"] == phone for user in read_db()["users"])
     if purpose == "register" and exists:
         raise HTTPException(status_code=409, detail="این شماره موبایل قبلاً ثبت شده است.")
@@ -180,8 +382,10 @@ def request_otp(payload: dict):
 
 @app.post("/api/auth/register")
 def register(payload: dict):
-    name, phone = str(payload.get("name", "")).strip(), str(payload.get("phone", "")).strip().translate(DIGITS)
-    code = str(payload.get("code", "")).strip().translate(DIGITS)
+    name = clean_text(payload.get("name"), 100, "نام")
+    phone = clean_text(payload.get("phone"), 20, "شماره موبایل").translate(DIGITS)
+    code = clean_text(payload.get("code"), 12, "کد تایید").translate(DIGITS)
+    email = clean_text(payload.get("email"), 120, "ایمیل")
     if not name or not re.match(r"^09\d{9}$", phone):
         raise HTTPException(status_code=400, detail="نام و شماره موبایل معتبر الزامی است.")
     db = read_db()
@@ -191,7 +395,7 @@ def register(payload: dict):
         otp_service.verify_otp(phone, "register", code)
     except otp_service.OtpError as error:
         raise HTTPException(status_code=error.status_code, detail=error.detail)
-    user = {"id": uid("usr"), "name": name, "phone": phone, "email": str(payload.get("email", "")).strip(), "passwordHash": "", "role": "athlete", "birthDate": "", "nationalId": "", "gender": "", "emergencyContact": "", "address": "", "belt": "", "avatar": "", "bio": "", "insurancePhoto": "", "medicalLetterPhoto": "", "agreementAccepted": False, "registrationStatus": "incomplete", "rejectionReason": "", "createdAt": now_iso()}
+    user = {"id": uid("usr"), "name": name, "phone": phone, "email": email, "passwordHash": "", "role": "athlete", "birthDate": "", "nationalId": "", "gender": "", "emergencyContact": "", "address": "", "belt": "", "avatar": "", "bio": "", "insurancePhoto": "", "medicalLetterPhoto": "", "agreementAccepted": False, "registrationStatus": "incomplete", "rejectionReason": "", "createdAt": now_iso()}
     db["users"].append(user)
     write_db(db)
     return {"token": create_token(user), "user": safe_user(user)}
@@ -199,9 +403,9 @@ def register(payload: dict):
 
 @app.post("/api/auth/login")
 def login(payload: dict):
-    phone = str(payload.get("phone", "")).strip().translate(DIGITS)
-    code = str(payload.get("code", "")).strip().translate(DIGITS)
-    password = str(payload.get("password", ""))
+    phone = clean_text(payload.get("phone"), 20, "شماره موبایل").translate(DIGITS)
+    code = clean_text(payload.get("code"), 12, "کد تایید").translate(DIGITS)
+    password = clean_text(payload.get("password"), 72, "رمز عبور")
     user = next((item for item in read_db()["users"] if item["phone"] == phone), None)
     if code:
         if not user:
@@ -258,9 +462,11 @@ def profile(
     db = read_db()
     user = next((item for item in db["users"] if item["id"] == current_user["id"]), None)
     became_pending = False
+    field_limits = {"name": 100, "phone": 20, "email": 120, "birthDate": 40, "nationalId": 20, "gender": 30, "emergencyContact": 30, "address": 300, "belt": 40, "bio": 1000}
     for key, value in {"name": name, "phone": phone, "email": email, "birthDate": birthDate, "nationalId": nationalId, "gender": gender, "emergencyContact": emergencyContact, "address": address, "belt": belt, "bio": bio}.items():
         if value is not None:
-            user[key] = str(value).strip().translate(DIGITS) if key in {"phone", "nationalId", "emergencyContact"} else str(value).strip()
+            clean = clean_text(value, field_limits[key], key)
+            user[key] = clean.translate(DIGITS) if key in {"phone", "nationalId", "emergencyContact"} else clean
     if agreementAccepted is not None:
         user["agreementAccepted"] = str(agreementAccepted).lower() in {"true", "1", "yes", "on"}
     if avatar and avatar.filename:
@@ -304,8 +510,10 @@ def profile(
 
 @app.put("/api/profile/password")
 def change_password(payload: dict, current_user: dict = Depends(get_current_user)):
-    current_password = str(payload.get("currentPassword", ""))
-    new_password = str(payload.get("newPassword", ""))
+    current_password = clean_text(payload.get("currentPassword"), 72, "رمز عبور فعلی")
+    new_password = clean_text(payload.get("newPassword"), 72, "رمز عبور جدید")
+    if len(new_password.encode("utf-8")) > 72:
+        raise HTTPException(status_code=400, detail="رمز عبور جدید خیلی بلند است.")
     if not verify_password(current_password, current_user.get("passwordHash", "")):
         raise HTTPException(status_code=400, detail="رمز عبور فعلی نادرست است.")
     if len(new_password) < 8:
@@ -333,7 +541,7 @@ def add_enrollment(payload: dict, current_user: dict = Depends(get_current_user)
         if current_user.get("registrationStatus") == "rejected":
             raise HTTPException(status_code=403, detail="ثبت‌نام شما توسط ادمین رد شده است؛ لطفاً پروفایل را اصلاح و دوباره ارسال کنید.")
         raise HTTPException(status_code=403, detail="تا زمانی که ادمین ثبت‌نام شما را تأیید نکند، امکان ثبت‌نام در کلاس وجود ندارد.")
-    class_id, db = str(payload.get("classId", "")), read_db()
+    class_id, db = clean_text(payload.get("classId"), 64, "کلاس"), read_db()
     class_item = next((item for item in db["classes"] if item["id"] == class_id), None)
     if not class_item:
         raise HTTPException(status_code=404, detail="کلاس یافت نشد.")
@@ -390,7 +598,7 @@ def add_payment(background_tasks: BackgroundTasks, amount: int = Form(...), mont
         raise HTTPException(status_code=400, detail=amount_error)
     if any(item["userId"] == current_user["id"] and item.get("classId") == classId and item.get("monthKey") == month_key and item.get("sessions") == sessions and item.get("status") != "rejected" for item in db["payments"]):
         raise HTTPException(status_code=409, detail="برای این کلاس و ماه، رسید دیگری در حال بررسی یا تایید شده است.")
-    item = {"id": uid("pay"), "userId": current_user["id"], "classId": classId, "amount": amount, "sessions": sessions, "month": month_label, "monthKey": month_key, "description": (description or "").strip(), "receiptName": receipt.filename or "receipt", "receiptUrl": save_upload(receipt, "receipts", ("image/", "application/pdf")), "status": "pending", "createdAt": now_iso()}
+    item = {"id": uid("pay"), "userId": current_user["id"], "classId": classId, "amount": amount, "sessions": sessions, "month": month_label, "monthKey": month_key, "description": clean_text(description, 500, "توضیحات"), "receiptName": receipt.filename or "receipt", "receiptUrl": save_upload(receipt, "receipts", ("image/", "application/pdf")), "status": "pending", "createdAt": now_iso()}
     db["payments"].insert(0, item)
     write_db(db)
     background_tasks.add_task(notifications.notify_admin_new_payment, current_user.get("name", ""), amount, month_label)
@@ -422,7 +630,7 @@ def admin_users(current_admin: dict = Depends(get_current_admin)):
 
 @app.patch("/api/admin/users/{user_id}/registration")
 def review_registration(user_id: str, payload: dict, current_admin: dict = Depends(get_current_admin)):
-    status_value = str(payload.get("status", "")).strip()
+    status_value = clean_text(payload.get("status"), 20, "وضعیت تأیید")
     if status_value not in {"approved", "rejected"}:
         raise HTTPException(status_code=400, detail="وضعیت تأیید معتبر نیست.")
     db = read_db()
@@ -432,7 +640,7 @@ def review_registration(user_id: str, payload: dict, current_admin: dict = Depen
     if user.get("registrationStatus") != "pending":
         raise HTTPException(status_code=400, detail="این ورزشکار درخواست در انتظار تأیید ندارد.")
     user["registrationStatus"] = status_value
-    user["rejectionReason"] = "" if status_value == "approved" else str(payload.get("reason", "")).strip() or "لطفاً اطلاعات یا مدارک خود را اصلاح و دوباره ارسال کنید."
+    user["rejectionReason"] = "" if status_value == "approved" else clean_text(payload.get("reason"), 500, "دلیل رد") or "لطفاً اطلاعات یا مدارک خود را اصلاح و دوباره ارسال کنید."
     user["reviewedAt"] = now_iso()
     user["reviewedBy"] = current_admin.get("name", "ادمین باشگاه")
     write_db(db)
@@ -481,9 +689,6 @@ def admin_delete_user(user_id: str, current_admin: dict = Depends(get_current_ad
     return {"ok": True}
 
 
-MAIN_ADMIN_PHONE = "09304130229"
-
-
 @app.get("/api/admin/admins")
 def admin_admins(current_admin: dict = Depends(get_current_admin)):
     db = read_db()
@@ -512,10 +717,12 @@ def delete_admin(admin_id: str, current_admin: dict = Depends(get_current_admin)
 
 @app.post("/api/admin/admins")
 def create_admin(payload: dict, current_admin: dict = Depends(get_current_admin)):
-    name = str(payload.get("name", "")).strip()
-    phone = str(payload.get("phone", "")).strip().translate(DIGITS)
-    password = str(payload.get("password", ""))
-    if not name or not re.match(r"^09\d{9}$", phone) or len(password) < 8:
+    if current_admin.get("phone") != MAIN_ADMIN_PHONE:
+        raise HTTPException(status_code=403, detail="شما این دسترسی را ندارید.")
+    name = clean_text(payload.get("name"), 100, "نام")
+    phone = clean_text(payload.get("phone"), 20, "شماره موبایل").translate(DIGITS)
+    password = clean_text(payload.get("password"), 72, "رمز عبور")
+    if not name or not re.match(r"^09\d{9}$", phone) or len(password) < 8 or len(password.encode("utf-8")) > 72:
         raise HTTPException(status_code=400, detail="نام، شماره موبایل معتبر و رمز عبور حداقل ۸ کاراکتر الزامی است.")
     db = read_db()
     if any(user.get("phone") == phone for user in db["users"]):
@@ -524,7 +731,7 @@ def create_admin(payload: dict, current_admin: dict = Depends(get_current_admin)
         "id": uid("usr"),
         "name": name,
         "phone": phone,
-        "email": str(payload.get("email", "")).strip(),
+        "email": clean_text(payload.get("email"), 120, "ایمیل"),
         "passwordHash": hash_password(password),
         "role": "admin",
         "birthDate": "",
@@ -550,21 +757,21 @@ def admin_payments(current_admin: dict = Depends(get_current_admin)):
 
 @app.patch("/api/admin/payments/{payment_id}")
 def review_payment(payment_id: str, payload: dict, current_admin: dict = Depends(get_current_admin)):
-    if payload.get("status") not in {"approved", "rejected"}:
+    if clean_text(payload.get("status"), 20, "وضعیت بررسی") not in {"approved", "rejected"}:
         raise HTTPException(status_code=400, detail="وضعیت بررسی معتبر نیست.")
     db = read_db()
     payment = next((item for item in db["payments"] if item["id"] == payment_id), None)
     if not payment:
         raise HTTPException(status_code=404, detail="رسید پرداخت یافت نشد.")
-    payment.update({"status": payload["status"], "reviewedAt": now_iso(), "reviewedBy": current_admin["id"], "adminNote": str(payload.get("adminNote", "")).strip()[:500]})
+    payment.update({"status": payload["status"], "reviewedAt": now_iso(), "reviewedBy": current_admin["id"], "adminNote": clean_text(payload.get("adminNote"), 500, "یادداشت ادمین")})
     write_db(db)
     return payment
 
 
 def valid_class(payload: dict) -> dict:
     keys = ("title", "level", "coach", "days", "time", "ageRange", "description", "color")
-    item = {key: str(payload.get(key, "")).strip() for key in keys}
-    fee_type = str(payload.get("feeType", "monthly")).strip()
+    item = {key: clean_text(payload.get(key), 400, key) for key in keys}
+    fee_type = clean_text(payload.get("feeType"), 20, "نوع شهریه") or "monthly"
     if fee_type not in {"monthly", "session"}:
         raise HTTPException(status_code=400, detail="نوع شهریه باید ماهانه یا جلسه‌ای باشد.")
     item["feeType"] = fee_type
@@ -626,7 +833,7 @@ def admin_messages(current_admin: dict = Depends(get_current_admin)):
 
 @app.patch("/api/admin/messages/{message_id}")
 def update_message(message_id: str, payload: dict, current_admin: dict = Depends(get_current_admin)):
-    if payload.get("status") not in {"new", "read", "archived"}:
+    if clean_text(payload.get("status"), 20, "وضعیت پیام") not in {"new", "read", "archived"}:
         raise HTTPException(status_code=400, detail="وضعیت پیام معتبر نیست.")
     db = read_db()
     message = next((item for item in db["contactMessages"] if item["id"] == message_id), None)
@@ -638,19 +845,19 @@ def update_message(message_id: str, payload: dict, current_admin: dict = Depends
 
 
 def valid_player(payload: dict):
-    name = str(payload.get("name", "")).strip()
-    belt = str(payload.get("belt", "")).strip()
-    belt_color = str(payload.get("beltColor", "#17212b")).strip()
-    age_group = str(payload.get("ageGroup", "")).strip()
-    photo = str(payload.get("photo", "")).strip()
+    name = clean_text(payload.get("name"), 100, "نام ورزشکار")
+    belt = clean_text(payload.get("belt"), 40, "کمربند")
+    belt_color = clean_text(payload.get("beltColor"), 7, "رنگ کمربند") or "#17212b"
+    age_group = clean_text(payload.get("ageGroup"), 40, "گروه سنی")
+    photo = clean_text(payload.get("photo"), 200, "مسیر عکس")
     raw_medals = payload.get("medals", [])
     medals = []
     if isinstance(raw_medals, list):
-        for item in raw_medals:
+        for item in raw_medals[:50]:
             if not isinstance(item, dict):
                 continue
-            kind = str(item.get("kind", "")).strip()
-            title = str(item.get("title", "")).strip()
+            kind = clean_text(item.get("kind"), 10, "نوع مدال")
+            title = clean_text(item.get("title"), 150, "عنوان مدال")
             if kind in {"طلا", "نقره", "برنز"} and title:
                 medals.append({"kind": kind, "title": title})
     if not name or not belt or not re.match(r"^#[0-9a-fA-F]{6}$", belt_color):
@@ -733,9 +940,9 @@ def delete_player(player_id: str, current_admin: dict = Depends(get_current_admi
 
 
 def valid_club_achievement(payload: dict):
-    title = str(payload.get("title", "")).strip()
-    year = str(payload.get("year", "")).strip()
-    photo = str(payload.get("photo", "")).strip()
+    title = clean_text(payload.get("title"), 200, "عنوان افتخار")
+    year = clean_text(payload.get("year"), 12, "سال")
+    photo = clean_text(payload.get("photo"), 200, "مسیر عکس")
     if not title:
         raise HTTPException(status_code=400, detail="عنوان افتخار الزامی است.")
     if photo and not photo.startswith("/uploads/"):
@@ -802,8 +1009,8 @@ def update_settings(payload: dict, current_admin: dict = Depends(get_current_adm
     settings = db["settings"]
     for key in ("clubName", "coachName", "phone", "mobile", "email", "address"):
         if key in payload:
-            settings[key] = str(payload[key]).strip()
+            settings[key] = clean_text(payload[key], 300, key)
     if isinstance(payload.get("socials"), dict):
-        settings["socials"] = {**settings.get("socials", {}), **{key: str(value).strip() for key, value in payload["socials"].items() if key in {"instagram", "telegram"}}}
+        settings["socials"] = {**settings.get("socials", {}), **{key: clean_text(value, 200, key) for key, value in payload["socials"].items() if key in {"instagram", "telegram"}}}
     write_db(db)
     return settings

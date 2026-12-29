@@ -2,24 +2,43 @@
 from datetime import datetime, timedelta, timezone
 import bcrypt
 import jwt
+from dotenv import load_dotenv
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from .db import read_db
+from .db import BASE_DIR, read_db
 
-JWT_SECRET = os.getenv("JWT_SECRET", "tsunami-dev-secret-change-me")
+load_dotenv(BASE_DIR / ".env")
+
 JWT_ALG = "HS256"
-JWT_EXPIRE_DAYS = 30
+JWT_EXPIRE_DAYS = 7
+MAX_PASSWORD_BYTES = 72
+
+
+def get_jwt_secret() -> str:
+    secret = os.getenv("JWT_SECRET", "").strip()
+    if len(secret.encode("utf-8")) < 32:
+        raise RuntimeError("JWT_SECRET باید حداقل ۳۲ بایت تصادفی در فایل .env تنظیم شود.")
+    return secret
+
+
+JWT_SECRET = get_jwt_secret()
 
 security = HTTPBearer(auto_error=False)
 
 
 def hash_password(password: str) -> str:
-    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+    raw = password.encode("utf-8")
+    if len(raw) > MAX_PASSWORD_BYTES:
+        raise ValueError("رمز عبور خیلی بلند است.")
+    return bcrypt.hashpw(raw, bcrypt.gensalt()).decode("utf-8")
 
 
 def verify_password(password: str, password_hash: str) -> bool:
     try:
-        return bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("utf-8"))
+        raw = password.encode("utf-8")
+        if len(raw) > MAX_PASSWORD_BYTES:
+            return False
+        return bcrypt.checkpw(raw, password_hash.encode("utf-8"))
     except Exception:
         return False
 
@@ -44,7 +63,7 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="ابتدا وارد حساب کاربری شوید.")
     token = credentials.credentials
     try:
-        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALG])
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALG], options={"require": ["exp", "sub"]})
     except Exception:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="نشست نامعتبر است. دوباره وارد شوید.")
 
